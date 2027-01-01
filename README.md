@@ -208,11 +208,39 @@ Pastikan `/api/health` melaporkan `"ok": true`, `"serverAudioEnabled": true`, `"
 
 **5. Update, backup, dan rollback**
 
-```bash
-# Update dari komputer pengembangan:
-STB_HOST=IP-SERVER STB_PORT=22 ./scripts/deploy-stb.sh
+**Sinkronisasi update lokal ↔ STB (Git):**
 
-# Atau langsung di server:
+Kedua salinan proyek memakai remote GitHub `origin` branch `main`. Update dapat dibuat dari mesin lokal maupun STB selama autentikasi Git tersedia di mesin tersebut.
+
+1. Tarik update terbaru sebelum mengubah kode:
+
+   ```bash
+   git pull --ff-only
+   ```
+
+2. Setelah perubahan selesai dan lolos `npm run check && npm test && npm run build`, commit dan push dari mesin tempat perubahan dibuat:
+
+   ```bash
+   git add <file-yang-berubah>
+   git commit -m "pesan update"
+   git push origin main
+   ```
+
+3. Terapkan update di mesin satunya:
+   - **Mesin lokal:** `git pull --ff-only` atau `./scripts/update.sh`
+   - **STB:** di direktori proyek, jalankan `./scripts/update.sh` — skrip menarik update Git, lalu rebuild/recreate container dan menampilkan health.
+
+`scripts/update.sh` aman dijalankan di kedua mesin; di lokal hanya memperbarui source, di STB sekaligus build dan restart container. `.env`, `data/`, dan `node_modules/` tidak disimpan di Git.
+
+Alternatif tanpa Git untuk mengirim file dari komputer pengembangan:
+
+```bash
+STB_HOST=IP-SERVER STB_PORT=22 ./scripts/deploy-stb.sh
+```
+
+Atau rebuild manual langsung di server:
+
+```bash
 cd /opt/lavazule-music
 docker compose -f docker-compose.yml -f docker-compose.stb.yml up -d --build
 ```
@@ -390,6 +418,16 @@ Jalankan `npm run build` lalu `npm start`, atau gunakan `npm run dev`. Di Docker
 
 - Pastikan speaker aktif, kabel AUX terpasang, dan volume speaker tidak nol.
 - Cek volume UI dan `alsamixer` di host.
+- Khusus STB dengan kartu `S905XP212` (Amlogic), pastikan routing analog aktif dan volume mixer tidak nol:
+
+  ```bash
+  amixer -c 0 cset numid=15 1
+  amixer -c 0 cset numid=16 1
+  amixer -c 0 sset 'ACODEC' 100% unmute
+  alsactl store
+  ```
+
+  Jika memakai unit `/etc/systemd/system/alsa-restore-custom.service`, pastikan urutannya `After=sound.target alsa-restore.service` dan `Wants=sound.target alsa-restore.service` agar state mixer tidak tertimpa saat boot.
 - Pilih perangkat analog/AUX yang benar di **Pengaturan → Output audio**. Mode `auto` memilih kandidat analog pertama.
 - Klik **Deteksi ulang** jika perangkat baru dicolokkan.
 - Periksa log container untuk error `end-file` atau `mpvError`.
