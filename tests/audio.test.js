@@ -57,6 +57,33 @@ test('parseMpvAudioDevices: membaca ID, label, klasifikasi analog/digital, dan m
   assert.deepEqual(parseMpvAudioDevices('List of audio decoders:\n\tauto\tAutoselect'), []);
 });
 
+test('parseMpvAudioDevices: format mpv 0.35 dengan header detected dan ID ber-tanda kutip', () => {
+  const output = `[W][1] pw.conf | can't load config client.conf
+List of detected audio devices:
+  'auto' (Autoselect device)
+  'alsa' (Default (alsa))
+  'alsa/plughw:CARD=S905XP212,DEV=0' (S905X-P212, /Hardware device with all software conversions)
+  'alsa/default:CARD=S905XP212' (S905X-P212, /Default Audio Device)
+  'alsa/dmix:CARD=S905XP212,DEV=0' (S905X-P212, /Direct sample mixing device)
+  'jack' (Default (jack))
+  'sdl' (Default (sdl))
+`;
+  const devices = parseMpvAudioDevices(output);
+  assert.deepEqual(
+    devices.map((d) => [d.id, d.label, d.analog]),
+    [
+      [
+        'alsa/plughw:CARD=S905XP212,DEV=0',
+        'S905X-P212, /Hardware device with all software conversions',
+        true,
+      ],
+      ['alsa/default:CARD=S905XP212', 'S905X-P212, /Default Audio Device', true],
+      ['alsa/dmix:CARD=S905XP212,DEV=0', 'S905X-P212, /Direct sample mixing device', true],
+    ],
+  );
+  assert.equal(pickAutoAudioDevice(devices).id, 'alsa/plughw:CARD=S905XP212,DEV=0');
+});
+
 test('parseAlsaProcDevices: fallback /proc/asound hanya mengambil playback dan memetakan kartu', () => {
   const cards = ` 0 [S905X-P212     ]: S905X-P212 - S905X-P212\n                      S905X-P212\n`;
   const pcm = `00-00: ALC Analog : ALC Analog : playback 1 : capture 1
@@ -309,6 +336,35 @@ test('createAudioManager: refresh mendeteksi perangkat baru dan mengembalikan st
   assert.equal(refreshed.previous.effectiveDevice, 'alsa/plughw:0,3');
   assert.equal(refreshed.state.effectiveDevice, 'alsa/plughw:0,0');
   assert.equal(manager.capabilities().audioDevices.length, 3);
+});
+
+test('createAudioManager: pulih otomatis setelah cold-start gagal mendeteksi mpv', () => {
+  let clock = 1000;
+  let calls = 0;
+  const manager = createAudioManager({
+    config: { audioDevice: 'auto' },
+    store: makeStore(),
+    logger: noopLogger,
+    now: () => clock,
+    retryIntervalMs: 5000,
+    discover: () => {
+      calls += 1;
+      if (calls === 1) return { mpvAvailable: false, devices: [] };
+      return { mpvAvailable: true, devices: parseMpvAudioDevices(MPV_HELP) };
+    },
+    hasAlsaAccess: () => true,
+  });
+
+  assert.equal(manager.capabilities().serverAudioAvailable, false);
+  clock += 1000;
+  assert.equal(manager.capabilities().serverAudioAvailable, false);
+  assert.equal(calls, 1);
+
+  clock += 5000;
+  const caps = manager.capabilities();
+  assert.equal(caps.serverAudioAvailable, true);
+  assert.equal(caps.audioDevice, 'alsa/plughw:0,0');
+  assert.equal(calls, 2);
 });
 
 test('MpvOutput: argumen audio-device mengikuti perangkat dan bisa diganti tanpa proses berjalan', async () => {

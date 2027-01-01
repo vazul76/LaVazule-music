@@ -40,13 +40,16 @@ export function parseMpvAudioDevices(output) {
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!inList) {
-      if (/^list of audio devices\s*:/i.test(line)) inList = true;
+      if (/^list of (?:detected )?audio devices\s*:/i.test(line)) inList = true;
       continue;
     }
     if (!line) continue;
     if (/^list of /i.test(line)) break;
 
-    const match = line.match(/^(\S+)(?:\s+(.*))?$/);
+    // mpv 0.35+ memakai header "List of detected audio devices:" dan ID
+    // ber-tanda kutip, mis. 'alsa/plughw:CARD=...,DEV=0' (label).
+    const quoted = line.match(/^'([^']+)'(?:\s+\((.*)\))?$/);
+    const match = quoted ? [quoted[0], quoted[1], quoted[2] || ''] : line.match(/^(\S+)(?:\s+(.*))?$/);
     if (!match) continue;
     const id = match[1];
     // ID device mpv selalu berformat <driver>/<nama>; lewati "auto" atau pesan log.
@@ -107,7 +110,8 @@ export function discoverAudioDevices(config, deps = {}) {
   try {
     const result = spawnSyncFn(mpvPath, ['--audio-device=help'], {
       encoding: 'utf8',
-      timeout: deps.timeoutMs || 3000,
+      // Beri ruang untuk cold-start STB yang sedang berat saat boot.
+      timeout: deps.timeoutMs || 10000,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     if (result) {
@@ -117,7 +121,7 @@ export function discoverAudioDevices(config, deps = {}) {
       } else if (result.error?.code !== 'ENOENT') {
         // Timeout/exit non-zero: pastikan binary memang bisa dijalankan.
         const version = spawnSyncFn(mpvPath, ['--version'], {
-          timeout: 2500,
+          timeout: deps.versionTimeoutMs || 5000,
           stdio: 'ignore',
         });
         mpvAvailable = Boolean(version && !version.error && version.status === 0);
@@ -232,6 +236,8 @@ export function createAudioManager({
   logger = console,
   discover = (cfg) => discoverAudioDevices(cfg),
   hasAlsaAccess = () => defaultHasAlsaAccess(config),
+  now = Date.now,
+  retryIntervalMs = 5000,
 } = {}) {
   const envDevice = normalizeId(config?.audioDevice) || 'null';
   const enabled = envDevice !== 'null';
@@ -355,16 +361,44 @@ export function createAudioManager({
     };
   }
 
+  let lastDiscoveryAt = now();
   let state = buildState(enabled ? runDiscovery() : { mpvAvailable: false, devices: [] });
 
+  /**
+   * Deteksi ulang otomatis bila startup dingin membuat mpv sempat timeout atau
+   * perangkat belum muncul. Dibatasi cooldown agar tidak memicu spawn berulang
+   * ketika mpv memang tidak terpasang.
+   */
+  function maybeRecover() {
+    if (!enabled || state.available) return;
+    const noMpv = !state.mpvAvailable;
+    const noDevices = state.mpvAvailable && state.devices.length === 0;
+    if (!noMpv && !noDevices) return;
+    if (now() - lastDiscoveryAt < retryIntervalMs) return;
+    lastDiscoveryAt = now();
+    const previous = state;
+    const next = buildState(runDiscovery());
+    state = next;
+    if (!previous.available && next.available) {
+      logger.log?.(`[audio] Speaker Server pulih otomatis (${next.effectiveDevice}).`);
+    }
+  }
+
   function getState() {
+    maybeRecover();
     return cloneState(state);
   }
 
+  function capabilities() {
+    maybeRecover();
+    return publicCapabilities(state);
+  }
+
   function refresh() {
-    const previous = getState();
+    const previous = cloneState(state);
+    lastDiscoveryAt = now();
     state = buildState(enabled ? runDiscovery() : { mpvAvailable: false, devices: [] });
-    return { state: getState(), previous };
+    return { state: cloneState(state), previous };
   }
 
   function select(rawSelection) {
@@ -413,7 +447,7 @@ export function createAudioManager({
   return {
     enabled,
     getState,
-    capabilities: () => publicCapabilities(state),
+    capabilities,
     refresh,
     select,
   };
