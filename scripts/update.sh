@@ -30,7 +30,10 @@ if command -v docker >/dev/null 2>&1 \
   docker compose -f docker-compose.yml -f docker-compose.stb.yml up -d --build
   docker compose -f docker-compose.yml -f docker-compose.stb.yml ps
   if command -v curl >/dev/null 2>&1; then
-    health_port="$(sed -n 's/^HOST_PORT=//p' .env 2>/dev/null | tail -n 1 | tr -d '\r\"'"
+    health_port="$(sed -n 's/^HOST_PORT=//p' .env 2>/dev/null | tail -n 1)"
+    health_port="${health_port%$'\r'}"
+    health_port="${health_port%\"}"
+    health_port="${health_port#\"}"
     health_port="${health_port:-8787}"
     echo "[update] Health:"
     curl -sS --max-time 5 "http://127.0.0.1:${health_port}/api/health" || true
