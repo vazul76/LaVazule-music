@@ -1,0 +1,32 @@
+name: lavazule-music
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        YTDLP_VERSION: ${YTDLP_VERSION:-2026.08.19}
+    image: lavazule-music:${IMAGE_TAG:-latest}
+    container_name: lavazule-music
+    restart: unless-stopped
+    ports:
+      - "${HOST_PORT:-8787}:8787"
+    environment:
+      PORT: "8787"
+      HOST: "0.0.0.0"
+      NODE_ENV: production
+      DATA_DIR: /app/data
+      STATIC_DIR: /app/dist
+      TZ: "${TZ:-Asia/Jakarta}"
+      APP_PASSCODE: "${APP_PASSCODE:-}"
+      APP_SECRET: "${APP_SECRET:-}"
+      # Default: output browser saja. Untuk audio server (mis. STB dengan speaker
+      # AUX), gunakan docker-compose.stb.yml.
+      AUDIO_DEVICE: "null"
+    volumes:
+      - lavazule-music-data:/app/data
+
+volumes:
+  lavazule-music-data:
+    name: lavazule-music-data

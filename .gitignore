@@ -1,0 +1,53 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+.vite/
+*.tsbuildinfo
+
+# Runtime data & secrets
+data/
+*.secret
+*.local
+
+# Environment & package manager auth
+.env
+.env.*
+!.env.example
+.npmrc
+
+# Logs & archives
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.tgz
+*.tar.gz
+backup/
+backups/
+
+# Test / coverage
+coverage/
+tests/.tmp/
+*.tmp
+.eslintcache
+
+# Editor / OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.orig
+*.rej
+
+# Certificates & keys
+*.pem
+*.key
+*.p12
+*.pfx

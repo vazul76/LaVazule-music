@@ -1,0 +1,16 @@
+node_modules
+dist
+data
+coverage
+tests
+scripts
+.env
+.env.*
+.git
+.gitignore
+.vscode
+.idea
+*.log
+*.md
+*.tgz
+*.tar.gz

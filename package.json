@@ -1,0 +1,37 @@
+{
+  "name": "lavazule-music",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Web player musik dengan output Speaker Server (mpv/ALSA) dan perangkat browser.",
+  "type": "module",
+  "main": "server/index.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "concurrently -k -n API,WEB -c magenta,cyan \"PORT=3001 node server/index.js\" \"vite --host 0.0.0.0 --port 5173\"",
+    "dev:server": "PORT=3001 node server/index.js",
+    "dev:web": "vite --host 0.0.0.0 --port 5173",
+    "build": "vite build",
+    "start": "node server/index.js",
+    "test": "node --test tests/*.test.js",
+    "check": "node --check server/index.js && node --check server/app.js && node --check server/playback.js && node --check server/audio.js && node --check server/ytdlp.js && node --check server/mpv.js && node --check server/spotify-public.js"
+  },
+  "dependencies": {
+    "express": "^5.2.1",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^5.1.1",
+    "autoprefixer": "^10.4.27",
+    "concurrently": "^9.2.1",
+    "lucide-react": "^0.576.0",
+    "postcss": "^8.5.6",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "react-router-dom": "^7.13.1",
+    "tailwindcss": "^3.4.19",
+    "vite": "^7.3.1",
+    "zustand": "^5.0.11"
+  }
+}

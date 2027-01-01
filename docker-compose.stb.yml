@@ -1,0 +1,13 @@
+# Override untuk server dengan akses ALSA langsung (/dev/snd), misalnya STB
+# Armbian dengan speaker AUX. Jalankan bersama compose utama:
+#   docker compose -f docker-compose.yml -f docker-compose.stb.yml up -d --build
+services:
+  app:
+    devices:
+      - "${AUDIO_SND_DEVICE:-/dev/snd}:/dev/snd"
+    # GID grup audio host; cek dengan: getent group audio
+    group_add:
+      - "${AUDIO_GID:-29}"
+    environment:
+      AUDIO_DEVICE: "${AUDIO_DEVICE_SERVER:-}"
+      AUDIO_DEVICE_STB: "${AUDIO_DEVICE_STB:-}"
