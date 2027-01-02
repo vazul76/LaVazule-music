@@ -11,6 +11,7 @@ Playlist disimpan lokal di server. Playlist publik YouTube/YouTube Music dan Spo
   - **Speaker Server**: `mpv` dengan perangkat audio server yang dideteksi otomatis. Perangkat dipilih di **Pengaturan** dan pilihan disimpan di `settings.json`.
   - **Perangkat browser**: semua tab yang terhubung dapat menjadi output, termasuk dipilih dari jarak jauh. Jika autoplay diblokir, tab tujuan menampilkan tombol **Aktifkan audio** dan remote menampilkan status **Menunggu aktivasi**.
 - **Pencarian dan streaming YouTube** melalui `yt-dlp`, dengan proxy `Range`, retry, dan resolve ulang URL stream.
+- **Normalisasi loudness** aktif secara default untuk Speaker Server dan perangkat browser: target default −16 LUFS dan true peak −1,5 dBTP, dengan gain statis per lagu serta cache persisten di `loudness.json`.
 - **Playlist lokal**: buat, ubah nama, sematkan, tambah/hapus lagu, dan hapus playlist.
 - **Impor playlist publik**: YouTube/YouTube Music (maksimal 500 lagu) dan Spotify publik (maksimal 1000 lagu; fallback embed 100 lagu). Playlist impor dapat di-refresh.
 - **Autentikasi opsional**: passcode `APP_PASSCODE`, cookie sesi HttpOnly bertanda tangan HMAC, dan rate limit login.
@@ -301,6 +302,14 @@ Perilaku penting:
 - **Shuffle**: lagu aktif tetap di urutan pertama; menonaktifkan shuffle mengembalikan urutan asli.
 - **Restart server**: antrean dan posisi tidak dipersistenkan. Playlist, volume/mute, perangkat audio Speaker Server, dan secret tetap tersimpan.
 
+### Normalisasi loudness
+
+- Semua output memakai gain statis per lagu yang dihitung dari pengukuran FFmpeg `loudnorm`. Target default `-16 LUFS` dan `-1.5 dBTP`; boost dibatasi maksimum `+12 dB` dan gain minimum `-30 dB` agar tidak clipping.
+- Analisis lagu unik dilakukan sekali di latar belakang oleh worker tunggal berurutan: lagu aktif, urutan antrean berikutnya, lalu sisa antrean. Hasil disimpan di `<DATA_DIR>/loudness.json` dan dipakai bersama oleh Speaker Server serta browser.
+- Speaker Server menerapkan gain melalui filter `volume` mpv; perangkat browser menerapkan gain melalui Web Audio `GainNode` dengan fallback atenuasi volume native.
+- Lagu yang belum selesai dianalisis memakai gain `0 dB` terlebih dahulu, lalu gain dikoreksi halus setelah analisis selesai. Jika analisis gagal, gain tetap `0 dB` dan percobaan diulang dengan jeda hingga maksimum empat kali.
+- Normalisasi aktif secara default. Untuk menonaktifkannya, set `LOUDNESS_NORMALIZATION=0`. Perubahan target atau versi cache menginvalidasi cache lama.
+
 ## Impor Playlist Publik
 
 ### YouTube / YouTube Music
@@ -337,7 +346,7 @@ Salin `.env.example` menjadi `.env`. Nilai yang sudah ada di environment proses 
 | `IMAGE_TAG` | `latest` | Tag image lokal `lavazule-music:<tag>`. |
 | `APP_PASSCODE` | kosong | Passcode login. Kosong = autentikasi nonaktif. |
 | `APP_SECRET` | kosong | Secret HMAC cookie sesi, minimal 16 karakter. Jika kosong, dibuat otomatis di `<DATA_DIR>/.secret` (mode 600). |
-| `DATA_DIR` | `./data` (Docker: `/app/data`) | Lokasi `playlists.json`, `settings.json`, dan `.secret`. |
+| `DATA_DIR` | `./data` (Docker: `/app/data`) | Lokasi `playlists.json`, `settings.json`, `loudness.json`, dan `.secret`. |
 | `STATIC_DIR` | `<proyek>/dist` | Lokasi build frontend. |
 | `AUDIO_DEVICE` | `auto` | Output Speaker Server: `auto`, `null`, atau nama perangkat. Base Compose memaksa `null`. |
 | `AUDIO_DEVICE_SERVER` | kosong → `auto` | Nilai yang diteruskan `docker-compose.stb.yml` sebagai `AUDIO_DEVICE`. |
@@ -347,6 +356,10 @@ Salin `.env.example` menjadi `.env`. Nilai yang sudah ada di environment proses 
 | `TZ` | `Asia/Jakarta` | Zona waktu container. |
 | `YTDLP_PATH` | `yt-dlp` | Path binary `yt-dlp`. Di Docker: `/usr/local/bin/yt-dlp`. |
 | `MPV_PATH` | `mpv` | Path binary `mpv`. |
+| `FFMPEG_PATH` | `ffmpeg` | Path binary `ffmpeg` untuk analisis loudness. |
+| `LOUDNESS_NORMALIZATION` | `1` | `0` menonaktifkan normalisasi loudness; nilai lain mengaktifkan. |
+| `LOUDNESS_TARGET_LUFS` | `-16` | Target loudness terintegrasi (LUFS). |
+| `LOUDNESS_TARGET_PEAK_DB` | `-1.5` | Batas true peak (dBTP) untuk gain statis. |
 | `YTDLP_VERSION` | `2026.08.19` | Versi rilis `yt-dlp` untuk build Docker. |
 | `MAX_YTDLP` | `2` | Maksimum proses `yt-dlp` paralel. |
 | `FORCE_SERVER_AUDIO` | `0` | `1` = lewati cek `/dev/snd` (khusus pengujian). Alias lama: `FORCE_STB=1`. |
@@ -354,7 +367,7 @@ Salin `.env.example` menjadi `.env`. Nilai yang sudah ada di environment proses 
 
 Urutan resolusi audio: `AUDIO_DEVICE` → `AUDIO_DEVICE_SERVER` → `AUDIO_DEVICE_STB` → default `auto`. Nilai `null` eksplisit menonaktifkan Speaker Server. Pilihan perangkat dari UI (`settings.json`) mengalahkan nilai awal env selama Speaker Server aktif.
 
-Variabel `.env` yang dipakai Compose: `APP_PASSCODE`, `APP_SECRET`, `TZ`, `HOST_PORT`, `IMAGE_TAG`, `AUDIO_DEVICE_SERVER`, `AUDIO_DEVICE_STB`, `AUDIO_GID`, `AUDIO_SND_DEVICE`, `YTDLP_VERSION`.
+Variabel `.env` yang dipakai Compose: `APP_PASSCODE`, `APP_SECRET`, `TZ`, `HOST_PORT`, `IMAGE_TAG`, `AUDIO_DEVICE_SERVER`, `AUDIO_DEVICE_STB`, `AUDIO_GID`, `AUDIO_SND_DEVICE`, `LOUDNESS_NORMALIZATION`, `LOUDNESS_TARGET_LUFS`, `LOUDNESS_TARGET_PEAK_DB`, `FFMPEG_PATH`, `YTDLP_VERSION`.
 
 ## Keamanan
 
@@ -439,6 +452,12 @@ Jalankan `npm run build` lalu `npm start`, atau gunakan `npm run dev`. Di Docker
 - Pastikan tab yang menjadi output tetap terbuka. Menutup tab akan menjeda pemutaran dan mengosongkan output.
 - Di ponsel, OS dapat menangguhkan tab latar belakang.
 
+### Normalisasi loudness tidak berjalan
+
+- Pastikan `LOUDNESS_NORMALIZATION` tidak bernilai `0` dan `ffmpeg` tersedia di server (`FFMPEG_PATH`).
+- Periksa log container untuk pesan `[loudness]`. Jika analisis gagal, lagu tetap diputar dengan gain `0 dB` dan dicoba ulang otomatis dengan jeda.
+- Cache berada di `<DATA_DIR>/loudness.json` (Docker: volume `lavazule-music-data`). Menghapus file tersebut memicu pengukuran ulang.
+
 ### Pencarian atau stream gagal (HTTP 502)
 
 - Perbarui `yt-dlp`. Di Docker, ubah `YTDLP_VERSION` di `.env` lalu build ulang.
@@ -480,7 +499,8 @@ Periksa `docker compose logs app` dan `docker inspect --format '{{json .State.He
 - Pencocokan Spotify ke YouTube dapat menghasilkan versi berbeda; metadata Spotify tetap disimpan.
 - Hanya ada satu sesi global dan satu output aktif; tidak ada multi-room atau pemutaran simultan.
 - Perangkat browser terikat pada tab aktif. Tab harus tetap terbuka dan mungkin memerlukan aktivasi audio.
-- Antrean, posisi pemutaran, riwayat pencarian, dan cache stream tidak persisten setelah restart server.
+- Antrean, posisi pemutaran, riwayat pencarian, dan cache stream tidak persisten setelah restart server. Cache gain loudness (`loudness.json`) tetap persisten.
+- Pada pemutaran pertama tanpa cache, lagu dapat terdengar dengan gain `0 dB` sesaat sampai analisis loudness selesai.
 - Tidak ada upload file audio lokal, podcast, atau radio Spotify.
 - Speaker Server bergantung pada kartu suara, driver ALSA, dan izin host. Perangkat tersimpan yang hilang harus dipilih ulang di Pengaturan.
 

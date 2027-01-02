@@ -84,6 +84,7 @@ function setup(
     stbAvailable = false,
     mpv = null,
     audio = null,
+    loudness = null,
     ytdlp = makeYtdlp(),
     store = makeStore(),
     rng = () => 0.42,
@@ -95,6 +96,7 @@ function setup(
     ytdlp,
     mpv,
     audio,
+    loudness,
     stbAvailable,
     logger: { warn() {}, error() {} },
     rng,
@@ -882,6 +884,9 @@ function makeFakeMpv() {
   mpv.setVolume = (volume) => {
     mpv.calls.push({ fn: 'setVolume', volume });
   };
+  mpv.setAudioGain = (gainDb) => {
+    mpv.calls.push({ fn: 'setAudioGain', gainDb });
+  };
   mpv.getPosition = () => mpv.position;
   mpv.getDuration = () => mpv.duration;
   mpv.isIdle = () => mpv.idle;
@@ -1167,4 +1172,165 @@ test('refreshAudioDevices: perangkat tersimpan hilang menghentikan Speaker Serve
   assert.equal(mpv.device, 'null');
   const caps = conn.last('capabilities');
   assert.equal(caps.capabilities.stbAvailable, false);
+});
+
+function makeFakeLoudness({ cached = {}, gains = {}, analyzeImpl = null } = {}) {
+  const map = new Map();
+  for (const [videoId, value] of Object.entries(cached)) {
+    map.set(videoId, typeof value === 'number' ? { gainDb: value } : value);
+  }
+  const calls = { analyze: [], shutdown: 0 };
+  return {
+    calls,
+    getEntry(videoId) {
+      return map.has(videoId) ? { ...map.get(videoId) } : null;
+    },
+    async analyze(videoId, url) {
+      calls.analyze.push({ videoId, url });
+      if (analyzeImpl) {
+        const result = await analyzeImpl(videoId, url, map);
+        if (result) map.set(videoId, result);
+        return result;
+      }
+      const entry = map.get(videoId) || {
+        gainDb: Number.isFinite(gains[videoId]) ? gains[videoId] : 0,
+      };
+      map.set(videoId, entry);
+      return { ...entry };
+    },
+    shutdown() {
+      calls.shutdown += 1;
+    },
+  };
+}
+
+async function waitForCondition(predicate, timeoutMs = 1000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (predicate()) return true;
+    await flush(5);
+  }
+  return Boolean(predicate());
+}
+
+test('loudness: antrean dianalisis di latar belakang berurutan dan gain diterapkan ke mpv/state', async (t) => {
+  const mpv = makeFakeMpv();
+  const loudness = makeFakeLoudness({
+    gains: { vid0001: -4.2, vid0002: 3.1, vid0003: -1.5 },
+  });
+  const config = { ...CONFIG, loudnessAnalysisDelayMs: 0 };
+  const { pb, c1 } = await startDevice(t, [T(1), T(2), T(3)], 0, {
+    config,
+    stbAvailable: true,
+    mpv,
+    loudness,
+  });
+
+  const done = await waitForCondition(
+    () =>
+      loudness.calls.analyze.length === 3 &&
+      pb.getState().queue.every((x) => Number.isFinite(x.gainDb) && x.gainDb !== 0),
+  );
+  assert.equal(done, true);
+  assert.deepEqual(
+    loudness.calls.analyze.map((x) => x.videoId),
+    ['vid0001', 'vid0002', 'vid0003'],
+  );
+  assert.equal(
+    loudness.calls.analyze[0].url,
+    'http://127.0.0.1:8787/api/stream/vid0001?key=token-internal',
+  );
+  assert.deepEqual(
+    pb.getState().queue.map((x) => x.gainDb),
+    [-4.2, 3.1, -1.5],
+  );
+  assert.equal(pb.getState().currentTrack.gainDb, -4.2);
+
+  // Lagu pertama dimuat sebelum analisis selesai (gain 0), lalu dikoreksi live.
+  const firstLoad = mpv.calls.find((c) => c.fn === 'load');
+  assert.equal(firstLoad.gainDb, 0);
+  assert.ok(mpv.calls.some((c) => c.fn === 'setAudioGain' && c.gainDb === -4.2));
+  const latestState = c1.last('state').state;
+  assert.equal(latestState.currentTrack.gainDb, -4.2);
+
+  // Lagu berikutnya dimuat dengan gain dari cache latar belakang.
+  mpv.duration = 101;
+  mpv.emit('fileLoaded');
+  mpv.position = 101;
+  mpv.emit('ended');
+  const moved = await waitForCondition(
+    () => mpv.calls.filter((c) => c.fn === 'load').length >= 2,
+  );
+  assert.equal(moved, true);
+  const secondLoad = mpv.calls.filter((c) => c.fn === 'load').at(-1);
+  assert.ok(secondLoad.url.includes('/api/stream/vid0002?key=token-internal'));
+  assert.equal(secondLoad.gainDb, 3.1);
+});
+
+test('loudness: gain dari cache langsung dipakai dan lagu ter-cache tidak dianalisis ulang', async (t) => {
+  const mpv = makeFakeMpv();
+  const loudness = makeFakeLoudness({
+    cached: { vid0002: -3 },
+    gains: { vid0001: 1.5 },
+  });
+  const config = { ...CONFIG, loudnessAnalysisDelayMs: 0 };
+  const { pb } = await startDevice(t, [T(1), T(2)], 0, {
+    config,
+    stbAvailable: true,
+    mpv,
+    loudness,
+  });
+
+  const done = await waitForCondition(
+    () => loudness.calls.analyze.length === 1 && pb.getState().queue[0].gainDb === 1.5,
+  );
+  assert.equal(done, true);
+  assert.deepEqual(
+    loudness.calls.analyze.map((x) => x.videoId),
+    ['vid0001'],
+  );
+  assert.deepEqual(
+    pb.getState().queue.map((x) => x.gainDb),
+    [1.5, -3],
+  );
+
+  mpv.duration = 101;
+  mpv.emit('fileLoaded');
+  mpv.position = 101;
+  mpv.emit('ended');
+  const moved = await waitForCondition(
+    () => mpv.calls.filter((c) => c.fn === 'load').length >= 2,
+  );
+  assert.equal(moved, true);
+  const secondLoad = mpv.calls.filter((c) => c.fn === 'load').at(-1);
+  assert.equal(secondLoad.gainDb, -3);
+});
+
+test('loudness: analisis gagal memakai gain netral dan tetap lanjut ke lagu berikutnya', async (t) => {
+  const mpv = makeFakeMpv();
+  const loudness = makeFakeLoudness({
+    analyzeImpl: async (videoId) => {
+      if (videoId === 'vid0001') throw new Error('FFmpeg gagal');
+      return { gainDb: -2 };
+    },
+  });
+  const config = { ...CONFIG, loudnessAnalysisDelayMs: 0 };
+  const { pb } = await startDevice(t, [T(1), T(2)], 0, {
+    config,
+    stbAvailable: true,
+    mpv,
+    loudness,
+  });
+
+  const done = await waitForCondition(
+    () => loudness.calls.analyze.length >= 2 && pb.getState().queue[1].gainDb === -2,
+  );
+  assert.equal(done, true);
+  assert.deepEqual(
+    loudness.calls.analyze.map((x) => x.videoId),
+    ['vid0001', 'vid0002'],
+  );
+  assert.equal(pb.getState().queue[0].gainDb, 0);
+  assert.equal(pb.getState().queue[1].gainDb, -2);
+  assert.equal(pb.getState().error, null);
 });

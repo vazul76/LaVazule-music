@@ -7,6 +7,12 @@ import { EventEmitter } from 'node:events';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function normalizeGainDb(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round(Math.min(12, Math.max(-30, n)) * 100) / 100;
+}
+
 export function detectMpv(config) {
   try {
     const r = spawnSync(config.mpvPath || 'mpv', ['--version'], {
@@ -59,6 +65,7 @@ export class MpvOutput extends EventEmitter {
     this.paused = true;
     this.idle = true;
     this.volume = 70;
+    this.gainDb = 0;
     this.lastStderr = '';
     this.device = config?.audioDevice || 'null';
   }
@@ -281,14 +288,30 @@ export class MpvOutput extends EventEmitter {
     }
   }
 
-  async load(url, { paused = false, startPosition = 0, volume } = {}) {
+  _gainFilter(gainDb = this.gainDb) {
+    const gain = normalizeGainDb(gainDb);
+    if (Math.abs(gain) < 0.01) return '';
+    return `lavfi=[volume=${gain.toFixed(2)}dB]`;
+  }
+
+  setAudioGain(gainDb) {
+    const next = normalizeGainDb(gainDb);
+    if (typeof gainDb === 'undefined' || gainDb === null) return false;
+    if (Math.abs(next - this.gainDb) < 0.005) return false;
+    this.gainDb = next;
+    return this._write({ command: ['set_property', 'af', this._gainFilter(next)] });
+  }
+
+  async load(url, { paused = false, startPosition = 0, volume, gainDb = 0 } = {}) {
     await this.ensureStarted();
     this.position = Math.max(0, Number(startPosition) || 0);
     this.duration = 0;
     this.idle = false;
     this.paused = Boolean(paused);
+    this.gainDb = normalizeGainDb(gainDb);
     if (volume !== undefined) this.volume = Math.round(volume);
     this._write({ command: ['set_property', 'volume', Math.round(this.volume)] });
+    this._write({ command: ['set_property', 'af', this._gainFilter()] });
     this._write({ command: ['set_property', 'pause', Boolean(paused)] });
     const ok = this._write({ command: ['loadfile', url, 'replace'] });
     if (!ok) throw new Error('Koneksi IPC mpv terputus');

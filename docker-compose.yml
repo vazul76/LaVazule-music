@@ -24,6 +24,10 @@ services:
       # Default: output browser saja. Untuk audio server (mis. STB dengan speaker
       # AUX), gunakan docker-compose.stb.yml.
       AUDIO_DEVICE: "null"
+      LOUDNESS_NORMALIZATION: "${LOUDNESS_NORMALIZATION:-1}"
+      LOUDNESS_TARGET_LUFS: "${LOUDNESS_TARGET_LUFS:--16}"
+      LOUDNESS_TARGET_PEAK_DB: "${LOUDNESS_TARGET_PEAK_DB:--1.5}"
+      FFMPEG_PATH: "${FFMPEG_PATH:-ffmpeg}"
     volumes:
       - lavazule-music-data:/app/data
 

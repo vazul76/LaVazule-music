@@ -8,10 +8,98 @@ function isSelfTarget(pb, connectionId) {
   );
 }
 
-function applyVolume(audio, pb) {
-  const v = Number(pb.volume);
-  audio.muted = Boolean(pb.muted);
-  audio.volume = Number.isFinite(v) ? Math.min(1, Math.max(0, v / 100)) : 0.7;
+function normalizeGainDb(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.min(12, Math.max(-30, n));
+}
+
+function gainMultiplier(value) {
+  return 10 ** (normalizeGainDb(value) / 20);
+}
+
+function resumeAudioContext(graph) {
+  const ctx = graph?.ctx;
+  if (!ctx || ctx.state === 'running') return;
+  try {
+    const p = ctx.resume();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch {
+    // abaikan
+  }
+}
+
+function ensureAudioGraph(graph, audio) {
+  if (graph.gain) return graph.gain;
+  const AudioCtx = typeof window !== 'undefined' ? window.AudioContext || window.webkitAudioContext : null;
+  if (!AudioCtx) return null;
+  let ctx = null;
+  try {
+    ctx = new AudioCtx();
+    const source = ctx.createMediaElementSource(audio);
+    const gain = ctx.createGain();
+    gain.gain.value = 1;
+    source.connect(gain);
+    gain.connect(ctx.destination);
+    graph.ctx = ctx;
+    graph.source = source;
+    graph.gain = gain;
+    graph.target = null;
+    audio.volume = 1;
+    audio.muted = false;
+    return gain;
+  } catch {
+    if (ctx) {
+      try {
+        ctx.close();
+      } catch {
+        // abaikan
+      }
+    }
+    return null;
+  }
+}
+
+function applyVolume(audio, pb, graph, { silent = false, immediate = false } = {}) {
+  const vRaw = Number(pb.volume);
+  const volume = Number.isFinite(vRaw) ? Math.min(1, Math.max(0, vRaw / 100)) : 0.7;
+  const norm = gainMultiplier(pb.currentTrack?.gainDb);
+  const muted = Boolean(pb.muted);
+  const gainNode = ensureAudioGraph(graph, audio);
+
+  if (gainNode) {
+    const target = silent || muted ? 0 : volume * norm;
+    const param = gainNode.gain;
+    if (immediate) {
+      try {
+        param.cancelScheduledValues?.(graph.ctx.currentTime);
+      } catch {
+        // abaikan
+      }
+      param.value = target;
+      graph.target = target;
+    } else if (graph.target === null || Math.abs(graph.target - target) > 0.0005) {
+      graph.target = target;
+      try {
+        param.setTargetAtTime(target, graph.ctx.currentTime, 0.04);
+      } catch {
+        param.value = target;
+      }
+    }
+    audio.volume = 1;
+    audio.muted = false;
+    if (!silent) resumeAudioContext(graph);
+    return;
+  }
+
+  // Fallback browser tanpa Web Audio: tetap dukung atenuasi lewat volume native.
+  if (silent) {
+    audio.muted = false;
+    audio.volume = 0;
+    return;
+  }
+  audio.muted = muted;
+  audio.volume = Math.min(1, Math.max(0, volume * norm));
 }
 
 function clampSeek(audio, pos) {
@@ -36,6 +124,7 @@ export default function DeviceAudio() {
   const playback = useAppStore((s) => s.playback);
   const connectionId = useAppStore((s) => s.connectionId);
   const audioRef = useRef(null);
+  const graphRef = useRef({ ctx: null, source: null, gain: null, target: null });
 
   // `${uid}:${streamNonce}` untuk sumber normal, `prime:${uid}` untuk hasil priming.
   const loadedKeyRef = useRef(null);
@@ -74,6 +163,8 @@ export default function DeviceAudio() {
     const cur = latestRef.current;
     if (!audio || !isSelfTarget(cur.playback, cur.connectionId) || !cur.playback.isPlaying) return;
     if (!loadedKeyRef.current) return;
+    ensureAudioGraph(graphRef.current, audio);
+    resumeAudioContext(graphRef.current);
     let p;
     try {
       p = audio.play();
@@ -117,8 +208,9 @@ export default function DeviceAudio() {
       audio.pause();
       audio.preload = 'auto';
       audio.src = `/api/stream/${encodeURIComponent(track.videoId)}?prime=${Date.now()}`;
-      audio.muted = false;
-      audio.volume = 0;
+      ensureAudioGraph(graphRef.current, audio);
+      resumeAudioContext(graphRef.current);
+      applyVolume(audio, pb, graphRef.current, { silent: true, immediate: true });
       loadedKeyRef.current = `prime:${track.uid}`;
       primeRef.current = { uid: track.uid, videoId: track.videoId };
       seekNonceRef.current = pb.seekNonce;
@@ -146,6 +238,9 @@ export default function DeviceAudio() {
     if (!audio || !track) return false;
     const key = loadedKeyRef.current;
     if (key && (key === `prime:${track.uid}` || key.startsWith(`${track.uid}:`))) {
+      ensureAudioGraph(graphRef.current, audio);
+      resumeAudioContext(graphRef.current);
+      applyVolume(audio, pb, graphRef.current);
       try {
         const p = audio.play();
         if (p && typeof p.then === 'function') {
@@ -183,6 +278,13 @@ export default function DeviceAudio() {
       primeRef.current = null;
       seekNonceRef.current = null;
       pendingSeekRef.current = null;
+      const graph = graphRef.current;
+      try {
+        graph.ctx?.close?.();
+      } catch {
+        // abaikan
+      }
+      graphRef.current = { ctx: null, source: null, gain: null, target: null };
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -221,7 +323,7 @@ export default function DeviceAudio() {
 
     // Sumber yang sama: hanya sinkronkan volume, pause/play, dan seek.
     if (loadedKeyRef.current === key) {
-      applyVolume(audio, playback);
+      applyVolume(audio, playback, graphRef.current);
       if (seekNonceRef.current !== playback.seekNonce) {
         seekNonceRef.current = playback.seekNonce;
         const pos = clampSeek(audio, playback.position);
@@ -264,7 +366,7 @@ export default function DeviceAudio() {
       } else {
         pendingSeekRef.current = pos;
       }
-      applyVolume(audio, playback);
+      applyVolume(audio, playback, graphRef.current);
       if (playback.isPlaying) {
         if (audio.paused) tryPlay(audio);
         else if (playback.isLoading) reportPlaying();
@@ -285,7 +387,7 @@ export default function DeviceAudio() {
     audio.src = `/api/stream/${encodeURIComponent(track.videoId)}?n=${playback.streamNonce}${
       playback.streamFresh ? '&fresh=1' : ''
     }`;
-    applyVolume(audio, playback);
+    applyVolume(audio, playback, graphRef.current);
     try {
       audio.load();
     } catch {

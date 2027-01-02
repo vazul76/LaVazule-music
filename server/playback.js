@@ -9,7 +9,11 @@ import {
 } from './player-logic.js';
 
 const TICK_MS = 500;
+const LOUDNESS_DELAY_MS = 200;
+const LOUDNESS_MAX_ATTEMPTS = 4;
+const LOUDNESS_RETRY_DELAYS_MS = [30000, 120000, 600000, 1800000];
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function publicState(state) {
   return state;
@@ -26,6 +30,7 @@ export function createPlayback({
   ytdlp,
   mpv = null,
   audio = null,
+  loudness = null,
   stbAvailable,
   logger = console,
   rng = Math.random,
@@ -44,6 +49,12 @@ export function createPlayback({
   let lastTickAt = Date.now();
   let stbPending = null;
   let prefetchTimer = null;
+  let loudnessRunning = false;
+  let loudnessRetryTimer = null;
+  const loudnessFailures = new Map();
+  const loudnessDelayMs = Number.isFinite(Number(config?.loudnessAnalysisDelayMs))
+    ? Math.max(0, Number(config.loudnessAnalysisDelayMs))
+    : LOUDNESS_DELAY_MS;
   let shuttingDown = false;
 
   const state = {
@@ -85,6 +96,186 @@ export function createPlayback({
       config.internalToken,
     )}`;
     return fresh ? `${base}&fresh=1` : base;
+  }
+
+  function normalizeTrackGain(track) {
+    if (!loudness || !track?.videoId) return 0;
+    const entry = loudness.getEntry?.(track.videoId);
+    const gain = Number(entry?.gainDb);
+    if (!Number.isFinite(gain)) return 0;
+    return Math.round(gain * 100) / 100;
+  }
+
+  function applyLoudnessGains({ broadcast = true } = {}) {
+    let changed = false;
+    let currentChanged = false;
+    for (const track of state.queue) {
+      const next = normalizeTrackGain(track);
+      const prev = Number.isFinite(track.gainDb) ? track.gainDb : null;
+      if (prev === null || Math.abs(prev - next) > 0.005) {
+        track.gainDb = next;
+        changed = true;
+        if (track === state.currentTrack) currentChanged = true;
+      }
+    }
+    if (currentChanged && state.output?.type === 'stb' && state.currentTrack) {
+      try {
+        mpv?.setAudioGain?.(state.currentTrack.gainDb || 0);
+      } catch (err) {
+        logger.warn?.(`[loudness] gagal menerapkan gain ke mpv: ${err.message}`);
+      }
+    }
+    if (changed && broadcast) broadcastFull();
+    return changed;
+  }
+
+  function loudnessKeyForTrack(track) {
+    if (track?.videoId) return `video:${track.videoId}`;
+    return `spotify:${track?.spotifyId || track?.uid || ''}`;
+  }
+
+  function loudnessFailureBlocked(key) {
+    const failure = loudnessFailures.get(key);
+    if (!failure) return false;
+    if (failure.attempts >= LOUDNESS_MAX_ATTEMPTS) return true;
+    return Date.now() < failure.until;
+  }
+
+  function scheduleLoudnessRetry() {
+    if (!loudness || shuttingDown || loudnessRunning) return;
+    if (loudnessRetryTimer) {
+      clearTimeout(loudnessRetryTimer);
+      loudnessRetryTimer = null;
+    }
+    let earliest = Infinity;
+    for (const failure of loudnessFailures.values()) {
+      if (failure.attempts >= LOUDNESS_MAX_ATTEMPTS) continue;
+      if (failure.until < earliest) earliest = failure.until;
+    }
+    if (!Number.isFinite(earliest)) return;
+    const delay = Math.max(1000, earliest - Date.now());
+    loudnessRetryTimer = setTimeout(() => {
+      loudnessRetryTimer = null;
+      kickLoudness();
+    }, delay);
+    loudnessRetryTimer.unref?.();
+  }
+
+  function recordLoudnessFailure(key, err) {
+    const previous = loudnessFailures.get(key);
+    const attempts = Math.min(LOUDNESS_MAX_ATTEMPTS, (previous?.attempts || 0) + 1);
+    const delay = LOUDNESS_RETRY_DELAYS_MS[Math.min(attempts - 1, LOUDNESS_RETRY_DELAYS_MS.length - 1)];
+    loudnessFailures.set(key, {
+      attempts,
+      until: attempts >= LOUDNESS_MAX_ATTEMPTS ? Infinity : Date.now() + delay,
+    });
+    const label = key.replace(/^(video|spotify):/, '');
+    logger.warn?.(
+      `[loudness] Analisis ${label} gagal (percobaan ${attempts}/${LOUDNESS_MAX_ATTEMPTS}): ${
+        err?.message || err
+      }`,
+    );
+    scheduleLoudnessRetry();
+  }
+
+  function loudnessPriorityTracks() {
+    const ordered = [];
+    const seen = new Set();
+    const total = state.order.length;
+    for (let i = 0; i < total; i += 1) {
+      const pos = state.orderPos >= 0 ? (state.orderPos + i) % total : i;
+      const idx = state.order[pos];
+      const track = state.queue[idx];
+      if (track && !seen.has(track.uid)) {
+        seen.add(track.uid);
+        ordered.push(track);
+      }
+    }
+    for (const track of state.queue) {
+      if (!seen.has(track.uid)) ordered.push(track);
+    }
+    return ordered;
+  }
+
+  function pickLoudnessCandidate() {
+    if (!loudness) return null;
+    for (const track of loudnessPriorityTracks()) {
+      if (!track.videoId && !track.spotifyId) continue;
+      if (track.videoId && loudness.getEntry?.(track.videoId)) continue;
+      if (loudnessFailureBlocked(loudnessKeyForTrack(track))) continue;
+      return track;
+    }
+    return null;
+  }
+
+  async function processLoudnessQueue() {
+    if (!loudness || shuttingDown || loudnessRunning) return;
+    loudnessRunning = true;
+    try {
+      while (!shuttingDown && loudness) {
+        const track = pickLoudnessCandidate();
+        if (!track) break;
+
+        if (!track.videoId) {
+          try {
+            const resolved = await ytdlp.resolveSpotifyTrack({
+              spotifyId: track.spotifyId,
+              title: track.title,
+              artist: track.artist,
+              durationSeconds: track.durationSeconds,
+            });
+            if (shuttingDown) return;
+            if (!resolved?.videoId) throw new Error('videoId hasil pencocokan Spotify kosong');
+            track.videoId = resolved.videoId;
+            if (resolved.durationSeconds && !track.durationSeconds) {
+              track.durationSeconds = resolved.durationSeconds;
+              if (track === state.currentTrack && !state.duration) {
+                state.duration = resolved.durationSeconds;
+              }
+            }
+            applyLoudnessGains();
+          } catch (err) {
+            if (shuttingDown) return;
+            recordLoudnessFailure(`spotify:${track.spotifyId || track.uid}`, err);
+            continue;
+          }
+        }
+
+        const videoId = track.videoId;
+        const failKey = `video:${videoId}`;
+        if (loudnessFailureBlocked(failKey)) continue;
+        if (loudness.getEntry?.(videoId)) {
+          applyLoudnessGains();
+          continue;
+        }
+
+        try {
+          const entry = await loudness.analyze(videoId, streamUrl(videoId));
+          if (shuttingDown) return;
+          const gain = Number(entry?.gainDb);
+          if (!entry || !Number.isFinite(gain)) {
+            throw new Error('Gain loudness tidak valid');
+          }
+          loudnessFailures.delete(failKey);
+          applyLoudnessGains();
+        } catch (err) {
+          if (shuttingDown) return;
+          recordLoudnessFailure(failKey, err);
+        }
+
+        if (loudnessDelayMs > 0) await sleep(loudnessDelayMs);
+      }
+    } finally {
+      loudnessRunning = false;
+      scheduleLoudnessRetry();
+    }
+  }
+
+  function kickLoudness() {
+    if (!loudness || shuttingDown || loudnessRunning) return;
+    processLoudnessQueue().catch((err) => {
+      logger.warn?.(`[loudness] Worker berhenti: ${err?.message || err}`);
+    });
   }
 
   function capabilities() {
@@ -207,6 +398,7 @@ export function createPlayback({
 
   function schedulePrefetch() {
     clearPrefetch();
+    kickLoudness();
     if (!state.currentTrack || !state.isPlaying) return;
     prefetchTimer = setTimeout(async () => {
       prefetchTimer = null;
@@ -307,6 +499,7 @@ export function createPlayback({
         if (seq !== loadSeq) return;
         track.videoId = resolved.videoId;
         if (!state.duration && resolved.durationSeconds) state.duration = resolved.durationSeconds;
+        applyLoudnessGains({ broadcast: false });
       } catch (err) {
         if (seq !== loadSeq) return;
         fail(`Gagal menemukan audio lagu di YouTube: ${err.message}`);
@@ -320,6 +513,7 @@ export function createPlayback({
       fail('Pilih output audio terlebih dahulu.');
       return;
     }
+    kickLoudness();
 
     if (out.type === 'stb') {
       if (!mpv || !serverAudioAvailable()) {
@@ -338,6 +532,7 @@ export function createPlayback({
           paused: !state.isPlaying,
           startPosition: start,
           volume: effectiveVolume(),
+          gainDb: Number.isFinite(track.gainDb) ? track.gainDb : 0,
         });
         if (seq !== loadSeq) return;
         broadcastFull();
@@ -367,7 +562,7 @@ export function createPlayback({
     const tracks = list
       .map((t) => sanitizeTrack(t))
       .filter(Boolean)
-      .map((t) => ({ ...t, uid: newQueueUid() }));
+      .map((t) => ({ ...t, uid: newQueueUid(), gainDb: normalizeTrackGain(t) }));
     if (!tracks.length) throw new Error('Tidak ada lagu untuk diputar.');
     const index = clamp(Number.parseInt(rawIndex, 10) || 0, 0, tracks.length - 1);
 
@@ -616,6 +811,7 @@ export function createPlayback({
         if (state.output?.type !== 'device' || state.output.clientId !== target.id) return;
         track.videoId = resolved.videoId;
         if (!state.duration && resolved.durationSeconds) state.duration = resolved.durationSeconds;
+        applyLoudnessGains({ broadcast: false });
       } catch (err) {
         if (seq !== loadSeq) return;
         fail(`Gagal menemukan audio lagu di YouTube: ${err.message}`);
@@ -738,6 +934,7 @@ export function createPlayback({
     state.orderPos = res.orderPos;
     state.queueIndex = res.orderPos >= 0 ? res.order[res.orderPos] : state.queueIndex;
     broadcastFull();
+    kickLoudness();
   }
 
   async function cycleRepeat() {
@@ -993,6 +1190,15 @@ export function createPlayback({
     shuttingDown = true;
     clearInterval(tickTimer);
     clearPrefetch();
+    if (loudnessRetryTimer) {
+      clearTimeout(loudnessRetryTimer);
+      loudnessRetryTimer = null;
+    }
+    try {
+      loudness?.shutdown?.();
+    } catch (err) {
+      logger.warn?.(`[loudness] gagal menghentikan layanan: ${err.message}`);
+    }
     broadcastFull();
   }
 

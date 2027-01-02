@@ -11,6 +11,7 @@ import { MpvOutput } from './mpv.js';
 import { createAudioManager, createStaticAudioAdapter } from './audio.js';
 import { createImporter } from './import.js';
 import { createPlayback } from './playback.js';
+import { createLoudnessService } from './loudness.js';
 
 function safeTokenEqual(a, b) {
   const ab = Buffer.from(String(a || ''));
@@ -49,6 +50,12 @@ export function createApplication({ config, logger = console, deps = {} }) {
           })
         : null;
   const importer = deps.importer || createImporter({ ytdlp, spotifyLogger: logger });
+  const loudness =
+    deps.loudness !== undefined
+      ? deps.loudness
+      : config.loudnessEnabled
+        ? createLoudnessService({ config, logger })
+        : null;
   const playback =
     deps.playback ||
     createPlayback({
@@ -57,6 +64,7 @@ export function createApplication({ config, logger = console, deps = {} }) {
       ytdlp,
       mpv,
       audio,
+      loudness,
       logger,
     });
 
@@ -436,7 +444,7 @@ export function createApplication({ config, logger = console, deps = {} }) {
     app,
     server,
     wss,
-    components: { store, auth, ytdlp, mpv, importer, playback, audio },
+    components: { store, auth, ytdlp, mpv, importer, playback, audio, loudness },
     get serverAudioAvailable() {
       return Boolean(playback.capabilities().serverAudioAvailable);
     },

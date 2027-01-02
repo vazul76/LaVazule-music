@@ -15,7 +15,7 @@
     "build": "vite build",
     "start": "node server/index.js",
     "test": "node --test tests/*.test.js",
-    "check": "node --check server/index.js && node --check server/app.js && node --check server/playback.js && node --check server/audio.js && node --check server/ytdlp.js && node --check server/mpv.js && node --check server/spotify-public.js"
+    "check": "node --check server/index.js && node --check server/app.js && node --check server/playback.js && node --check server/loudness.js && node --check server/audio.js && node --check server/ytdlp.js && node --check server/mpv.js && node --check server/spotify-public.js && node --check server/config.js"
   },
   "dependencies": {
     "express": "^5.2.1",

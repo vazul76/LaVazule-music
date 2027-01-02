@@ -47,6 +47,13 @@ function intEnv(env, key, fallback) {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+function floatEnv(env, key, fallback) {
+  const raw = env[key];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const n = Number.parseFloat(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 function getOrCreateSecret(dataDir, env) {
   if (env.APP_SECRET && env.APP_SECRET.length >= 16) return env.APP_SECRET;
   fs.mkdirSync(dataDir, { recursive: true });
@@ -98,7 +105,11 @@ export function loadConfig(env = process.env, { loadEnvFile = true } = {}) {
     audioDevice,
     ytdlpPath: env.YTDLP_PATH || 'yt-dlp',
     mpvPath: env.MPV_PATH || 'mpv',
+    ffmpegPath: env.FFMPEG_PATH || 'ffmpeg',
     maxYtdlp: intEnv(env, 'MAX_YTDLP', 2),
+    loudnessEnabled: env.LOUDNESS_NORMALIZATION !== '0',
+    loudnessTargetLufs: floatEnv(env, 'LOUDNESS_TARGET_LUFS', -16),
+    loudnessTargetPeakDb: floatEnv(env, 'LOUDNESS_TARGET_PEAK_DB', -1.5),
     forceServerAudio,
     // Alias lama; dipakai bila ada kode/konfigurasi lama yang membacanya.
     forceStb: forceServerAudio,
